@@ -164,3 +164,14 @@ Generated files:
 
 - `P:OrderID`: pickup action
 - `D:OrderID`: delivery action
+
+## Verify a result
+
+Run `python -m unittest discover -s tests -v` with Python 3.10 or later.
+The tests exercise a small route and verify the checked-in schedule against
+every order, the capacity constraints and the distances in `metrics.json`.
+This check does not run a new search or overwrite the saved solution.
+
+Use unique, non-empty order and driver IDs, positive sizes and capacities,
+and JSON booleans for solver flags. A schedule with an unknown driver or
+a malformed action fails validation before it can be scored.

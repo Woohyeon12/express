@@ -137,75 +137,44 @@ class SolverParams:
     adaptive_region_bias: bool = False
     second_reload_enabled: bool = False
 
+    def __post_init__(self) -> None:
+        for name in ("driver_lookahead", "multi_start_count", "kmeans_sample_size", "kmeans_iterations"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be positive.")
+        if self.recluster_interval is not None and self.recluster_interval < 1:
+            raise ValueError("recluster_interval must be positive or null.")
+        if self.cluster_size_scale_base <= 0:
+            raise ValueError("cluster_size_scale_base must be positive.")
+
     def to_dict(self) -> dict[str, int | float | None]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, raw: dict[str, object]) -> "SolverParams":
-        valid_names = {item.name for item in fields(cls)}
-        unknown = sorted(set(raw) - valid_names)
+        if not isinstance(raw, dict):
+            raise ValueError("Solver parameters must be a JSON object.")
+        defaults = {item.name: item.default for item in fields(cls)}
+        unknown = sorted(set(raw) - defaults.keys())
         if unknown:
             raise ValueError(f"Unknown solver parameter(s): {', '.join(unknown)}")
 
-        int_fields = {
-            "driver_lookahead",
-            "extra_candidate_target",
-            "cluster_candidate_limit",
-            "candidate_pool_limit",
-            "seed_candidate_target",
-            "region_candidate_limit",
-            "reload_candidate_limit",
-            "kmeans_sample_size",
-            "kmeans_iterations",
-            "rebalance_rounds",
-            "rebalance_source_pool",
-            "rebalance_target_pool",
-            "rebalance_window_depth",
-            "recluster_interval",
-            "lns_rounds",
-            "lns_source_pool",
-            "lns_target_pool",
-            "lns_window_depth",
-            "multi_start_count",
-            "multi_start_seed_step",
-            "random_seed",
-        }
-        float_fields = {
-            "non_cluster_pickup_gap_limit",
-            "non_cluster_delivery_gap_limit",
-            "candidate_pickup_weight",
-            "candidate_delivery_weight",
-            "candidate_size_ratio_weight",
-            "candidate_size_bonus",
-            "cluster_bonus_base",
-            "cluster_bonus_size_ratio_weight",
-            "addition_peak_weight",
-            "reload_nearest_gap_limit",
-            "reload_marginal_base",
-            "reload_marginal_trip_factor",
-            "reload_marginal_trip_offset",
-            "reload_gap_weight",
-            "reload_peak_weight",
-            "region_match_bonus_batch",
-            "region_match_bonus_seed",
-            "cluster_size_scale_base",
-        }
-        bool_fields = {
-            "enable_bottleneck_lns",
-            "shuffle_driver_order",
-            "adaptive_region_bias",
-            "second_reload_enabled",
-        }
-
+        # Derive types from the dataclass so adding a field cannot bypass parsing.
         normalized: dict[str, object] = {}
         for key, value in raw.items():
-            if key in int_fields:
-                normalized[key] = None if value is None else int(value)
-            elif key in float_fields:
+            default = defaults[key]
+            if key == "recluster_interval" and value is None:
+                normalized[key] = None
+            elif isinstance(default, bool):
+                if not isinstance(value, bool):
+                    raise ValueError(f"{key} must be true or false.")
+                normalized[key] = value
+            elif isinstance(default, float):
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise ValueError(f"{key} must be a finite number.")
                 normalized[key] = float(value)
-            elif key in bool_fields:
-                normalized[key] = bool(value)
             else:
+                if type(value) is not int:
+                    raise ValueError(f"{key} must be an integer.")
                 normalized[key] = value
         return cls(**normalized)
 
@@ -254,6 +223,28 @@ def load_drivers(path: str) -> list[Driver]:
         ]
 
 
+def _validate_inputs(orders: list[Order], drivers: list[Driver]) -> None:
+    """Reject ambiguous IDs before constructing any ID-indexed route state."""
+    for kind, records, id_field, amount in (
+        ("order", orders, "order_id", "size"),
+        ("driver", drivers, "driver_id", "capacity"),
+    ):
+        seen: set[str] = set()
+        for record in records:
+            key = getattr(record, id_field)
+            if not isinstance(key, str) or not key or key.strip() != key:
+                raise ValueError(f"Invalid {kind} ID: {key!r}")
+            if key in seen:
+                raise ValueError(f"Duplicate {kind} ID: {key}")
+            seen.add(key)
+            if getattr(record, amount) <= 0:
+                raise ValueError(f"{kind} {key} must have positive {amount}.")
+    capacity = max((driver.capacity for driver in drivers), default=0)
+    for order in orders:
+        if order.size > capacity:
+            raise ValueError(f"No driver has capacity for order {order.order_id}.")
+
+
 class DeliveryOptimizer:
     def __init__(
         self,
@@ -261,6 +252,7 @@ class DeliveryOptimizer:
         drivers: list[Driver],
         params: SolverParams | None = None,
     ) -> None:
+        _validate_inputs(orders, drivers)
         self.orders = orders
         self.drivers = drivers
         self.params = params or SolverParams()
@@ -1900,14 +1892,21 @@ def evaluate_schedule(
     drivers: list[Driver],
     schedule: dict[str, list[str]],
 ) -> Evaluation:
+    _validate_inputs(orders, drivers)
+    if not isinstance(schedule, dict):
+        raise ValueError("Schedule must map driver IDs to action lists.")
+    unknown = set(schedule).difference(driver.driver_id for driver in drivers)
+    if unknown:
+        raise ValueError(f"Unknown driver in schedule: {next(iter(unknown))!r}")
     orders_by_id = {order.order_id: order for order in orders}
-    drivers_by_id = {driver.driver_id: driver for driver in drivers}
     seen_pickups: set[str] = set()
     seen_deliveries: set[str] = set()
     route_distances: dict[str, float] = {}
 
     for driver in drivers:
         actions = schedule.get(driver.driver_id, [])
+        if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
+            raise ValueError(f"Invalid action list for {driver.driver_id}.")
         onboard: set[str] = set()
         position = driver.start
         carried_size = 0
